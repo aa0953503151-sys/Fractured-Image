@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head> 
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>碎影 - 初醒的晨曦</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background-color: #0A0A12;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            overflow: hidden;
+            font-family: 'Segoe UI', sans-serif;
+        }
+        #gameContainer { position: relative; box-shadow: 0 0 60px rgba(255, 215, 0, 0.1); }
+        #gameCanvas { display: block; background-color: #1A1A2E; border-radius: 4px; }
+        #ui-overlay {
+            position: absolute; top: 10px; left: 10px;
+            color: #F5F5F5; font-size: 14px; pointer-events: none;
+        }
+        #progress, #stable {
+            background: rgba(74,144,217,0.3); border-radius: 4px;
+            padding: 8px 12px; margin-bottom: 8px;
+        }
+        #hint {
+            position: absolute; bottom: 10px; left: 50%;
+            transform: translateX(-50%); color: rgba(245,245,245,0.5);
+            font-size: 12px; pointer-events: none;
+        }
+        .loading {
+            position: absolute; top: 50%; left: 50%;
+            transform: translate(-50%,-50%); color: #F5F5F5; font-size: 18px;
+        }
+    </style>
+</head>
+<body>
+    <div id="gameContainer">
+        <canvas id="gameCanvas"></canvas>
+        <div id="ui-overlay">
+            <div id="progress">进度: <span id="progressText">0</span>/25</div>
+            <div id="stable">稳定性: <span id="stableText">100</span>%</div>
+        </div>
+        <div id="hint">拖拽碎片与相邻位置交换 · 靠近正确位置自动吸附</div>
+        <div id="loading" class="loading">加载中...</div>
+    </div>
+
+    <script>
+    /* ===== 配置常量 ===== */
+    const CONFIG = {
+        GRID_ROWS: 5,
+        GRID_COLS: 5,
+        FRAGMENT_COUNT: 25,
+        CANVAS_WIDTH: 960,
+        CANVAS_HEIGHT: 540,
+        SNAP_DISTANCE: 25,
+        FRAGMENT_WIDTH: 0,
+        FRAGMENT_HEIGHT: 0,
+        COLORS: {
+            SNAP_SUCCESS: '#FFD700',
+            SNAP_LINE: '#FFB347'
+        }
+    };
+
+    /* ===== 游戏状态 ===== */
+    const gameState = {
+        fragments: [],
+        gridMap: [],      // 记录每个网格位置上的碎片
+        draggingFragment: null,
+        dragStartX: 0,
+        dragStartY: 0,
+        completeCount: 0
+    };
+
+    /* ===== Canvas ===== */
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    canvas.width = CONFIG.CANVAS_WIDTH;
+    canvas.height = CONFIG.CANVAS_HEIGHT;
+
+    /* ===== 图片 ===== */
+    const imagePaths = {
+        color: 'assets/Level_01/Level_01_Dawn_Color.png',
+        bw: 'assets/Level_01/Level_01_Dawn_BW.png'
+    };
+    let colorImage = new Image();
+    let bwImage = new Image();
+
+    /* ===== 洗牌 ===== */
+    function shuffleArray(array) {
+        for (let i = array.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [array[i], array[j]] = [array[j], array[i]];
+        }
+        return array;
+    }
+
+    /* ===== 碎片类 ===== */
+    class Fragment {
+        constructor(id, targetRow, targetCol, imgData) {
+            this.id = id;                    // 碎片ID (0-24)
+            this.targetRow = targetRow;       // 正确行
+            this.targetCol = targetCol;       // 正确列
+            
+            // 目标坐标
+            this.targetX = targetCol * CONFIG.FRAGMENT_WIDTH;
+            this.targetY = targetRow * CONFIG.FRAGMENT_HEIGHT;
+            
+            // 当前坐标
+            this.x = 0;
+            this.y = 0;
+            
+            this.imgData = imgData;
+            this.isSnapped = false;
+            this.isFlashing = false;
+            this.flashTimer = 0;
+        }
+
+        draw(ctx) {
+            ctx.save();
+            const cx = this.x + CONFIG.FRAGMENT_WIDTH / 2;
+            const cy = this.y + CONFIG.FRAGMENT_HEIGHT / 2;
+            ctx.translate(cx, cy);
+            
+            if (this.isFlashing) {
+                ctx.globalAlpha = 0.5 + Math.sin(this.flashTimer * 0.3) * 0.5;
+            }
+            
+            ctx.drawImage(
+                this.imgData,
+                -CONFIG.FRAGMENT_WIDTH / 2,
+                -CONFIG.FRAGMENT_HEIGHT / 2,
+                CONFIG.FRAGMENT_WIDTH,
+                CONFIG.FRAGMENT_HEIGHT
+            );
+            
+            ctx.strokeStyle = this.isSnapped ? CONFIG.COLORS.SNAP_SUCCESS : '#E8E8F0';
+            ctx.lineWidth = this.isSnapped ? 3 : 1;
+            ctx.strokeRect(
+                -CONFIG.FRAGMENT_WIDTH / 2,
+                -CONFIG.FRAGMENT_HEIGHT / 2,
+                CONFIG.FRAGMENT_WIDTH,
+                CONFIG.FRAGMENT_HEIGHT
+            );
+            ctx.restore();
+        }
+
+        containsPoint(px, py) {
+            return px >= this.x && px <= this.x + CONFIG.FRAGMENT_WIDTH &&
+                   py >= this.y && py <= this.y + CONFIG.FRAGMENT_HEIGHT;
+        }
+
+        triggerSnapFlash() {
+            this.isFlashing = true;
+            this.flashTimer = 0;
+        }
+
+        updateFlash() {
+            if (this.isFlashing) {
+                this.flashTimer++;
+                if (this.flashTimer > 10) {
+                    this.isFlashing = false;
+                    this.flashTimer = 0;
+                }
+            }
+        }
+
+        distanceToTarget() {
+            const dx = this.x - this.targetX;
+            const dy = this.y - this.targetY;
+            return Math.sqrt(dx * dx + dy * dy);
+        }
+
+        getGridPosition() {
+            return {
+                col: Math.round(this.x / CONFIG.FRAGMENT_WIDTH),
+                row: Math.round(this.y / CONFIG.FRAGMENT_HEIGHT)
+            };
+        }
+
+        setGridPosition(col, row) {
+            this.x = col * CONFIG.FRAGMENT_WIDTH;
+            this.y = row * CONFIG.FRAGMENT_HEIGHT;
+        }
+    }
+
+    /* ===== 初始化 ===== */
+    function initGame() {
+        CONFIG.FRAGMENT_WIDTH = Math.floor(CONFIG.CANVAS_WIDTH / CONFIG.GRID_COLS);
+        CONFIG.FRAGMENT_HEIGHT = Math.floor(CONFIG.CANVAS_HEIGHT / CONFIG.GRID_ROWS);
+
+        let loadedCount = 0;
+        colorImage.onload = () => { loadedCount++; if (loadedCount === 2) onImagesLoaded(); };
+        colorImage.onerror = () => { document.getElementById('loading').textContent = '图片加载失败'; };
+        bwImage.onload = () => { loadedCount++; if (loadedCount === 2) onImagesLoaded(); };
+        bwImage.onerror = () => { document.getElementById('loading').textContent = '图片加载失败'; };
+
+        colorImage.src = imagePaths.color;
+        bwImage.src = imagePaths.bw;
+    }
+
+    function onImagesLoaded() {
+        document.getElementById('loading').style.display = 'none';
+        createFragments();
+        gameLoop();
+    }
+
+    /* ===== 创建碎片 ===== */
+    function createFragments() {
+        // 初始化网格映射
+        gameState.gridMap = [];
+        for (let i = 0; i < CONFIG.FRAGMENT_COUNT; i++) {
+            gameState.gridMap.push(null);
+        }
+
+        // 创建位置列表并洗牌
+        const positions = [];
+        for (let i = 0; i < CONFIG.FRAGMENT_COUNT; i++) {
+            positions.push(i);
+        }
+        shuffleArray(positions);
+
+        // 创建临时canvas
+        const tempCanvas = document.createElement('canvas');
+        tempCanvas.width = CONFIG.FRAGMENT_WIDTH;
+        tempCanvas.height = CONFIG.FRAGMENT_HEIGHT;
+        const tempCtx = tempCanvas.getContext('2d');
+
+        // 为每个碎片创建图像
+        for (let i = 0; i < CONFIG.FRAGMENT_COUNT; i++) {
+            // 碎片在原图中的正确位置
+            const targetRow = Math.floor(i / CONFIG.GRID_COLS);
+            const targetCol = i % CONFIG.GRID_COLS;
+
+            // 提取图像
+            tempCtx.clearRect(0, 0, CONFIG.FRAGMENT_WIDTH, CONFIG.FRAGMENT_HEIGHT);
+            tempCtx.drawImage(
+                colorImage,
+                targetCol * CONFIG.FRAGMENT_WIDTH,
+                targetRow * CONFIG.FRAGMENT_HEIGHT,
+                CONFIG.FRAGMENT_WIDTH,
+                CONFIG.FRAGMENT_HEIGHT,
+                0, 0,
+                CONFIG.FRAGMENT_WIDTH,
+                CONFIG.FRAGMENT_HEIGHT
+            );
+
+            const fragmentImage = new Image();
+            fragmentImage.src = tempCanvas.toDataURL();
+
+            const fragment = new Fragment(i, targetRow, targetCol, fragmentImage);
+            
+            // 分配洗牌后的位置
+            const pos = positions[i];
+            const posRow = Math.floor(pos / CONFIG.GRID_COLS);
+            const posCol = pos % CONFIG.GRID_COLS;
+            fragment.setGridPosition(posCol, posRow);
+            
+            // 记录碎片在网格中的位置
+            gameState.gridMap[pos] = fragment;
+            
+            gameState.fragments.push(fragment);
+        }
+    }
+
+    /* ===== 绘制 ===== */
+    function drawBackground() {
+        if (bwImage.complete) {
+            ctx.drawImage(bwImage, 0, 0, canvas.width, canvas.height);
+        }
+    }
+
+    function drawGuidanceLines() {
+        if (!gameState.draggingFragment) return;
+        
+        const f = gameState.draggingFragment;
+        const dist = f.distanceToTarget();
+        
+        if (dist < 100) {
+            const alpha = 1 - (dist / 100);
+            ctx.save();
+            ctx.strokeStyle = CONFIG.COLORS.SNAP_LINE;
+            ctx.lineWidth = 2;
+            ctx.globalAlpha = alpha * 0.5;
+            
+            ctx.beginPath();
+            ctx.moveTo(f.x + CONFIG.FRAGMENT_WIDTH/2, f.y + CONFIG.FRAGMENT_HEIGHT/2);
+            ctx.lineTo(f.targetX + CONFIG.FRAGMENT_WIDTH/2, f.targetY + CONFIG.FRAGMENT_HEIGHT/2);
+            ctx.stroke();
+            
+            ctx.globalAlpha = alpha * 0.3;
+            ctx.fillStyle = CONFIG.COLORS.SNAP_SUCCESS;
+            ctx.fillRect(f.targetX, f.targetY, CONFIG.FRAGMENT_WIDTH, CONFIG.FRAGMENT_HEIGHT);
+            ctx.restore();
+        }
+    }
+
+    function gameLoop() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        drawBackground();
+
+        // 排序：拖拽的在上，吸附的在下
+        const sorted = [...gameState.fragments].sort((a, b) => {
+            if (a === gameState.draggingFragment) return 1;
+            if (b === gameState.draggingFragment) return -1;
+            if (a.isSnapped && !b.isSnapped) return -1;
+            if (!a.isSnapped && b.isSnapped) return 1;
+            return 0;
+        });
+
+        drawGuidanceLines();
+        for (const f of sorted) {
+            f.updateFlash();
+            f.draw(ctx);
+        }
+
+        document.getElementById('progressText').textContent = gameState.completeCount;
+        requestAnimationFrame(gameLoop);
+    }
+
+    /* ===== 交换/吸附判定 ===== */
+    function handleDrop() {
+        const f = gameState.draggingFragment;
+        if (!f || f.isSnapped) return;
+
+        // 计算释放位置所在的网格
+        const col = Math.round(f.x / CONFIG.FRAGMENT_WIDTH);
+        const row = Math.round(f.y / CONFIG.FRAGMENT_HEIGHT);
+
+        // 边界检查
+        if (col < 0 || col >= CONFIG.GRID_COLS || row < 0 || row >= CONFIG.GRID_ROWS) {
+            // 超出边界，返回原位
+            f.setGridPosition(
+                Math.round(f.x / CONFIG.FRAGMENT_WIDTH),
+                Math.round(f.y / CONFIG.FRAGMENT_HEIGHT)
+            );
+            return;
+        }
+
+        // 检查该位置是否有其他碎片
+        const otherFragment = gameState.gridMap[row * CONFIG.GRID_COLS + col];
+        
+        if (otherFragment && otherFragment !== f && !otherFragment.isSnapped) {
+            // 交换位置：获取拖拽碎片原来所在的网格
+            const oldCol = Math.round(gameState.dragStartX / CONFIG.FRAGMENT_WIDTH);
+            const oldRow = Math.round(gameState.dragStartY / CONFIG.FRAGMENT_HEIGHT);
+            
+            // 交换两个碎片的位置
+            f.setGridPosition(col, row);
+            otherFragment.setGridPosition(oldCol, oldRow);
+            
+            // 更新网格映射
+            gameState.gridMap[row * CONFIG.GRID_COLS + col] = f;
+            gameState.gridMap[oldRow * CONFIG.GRID_COLS + oldCol] = otherFragment;
+            
+            console.log('交换位置');
+            return;
+        }
+
+        // 检查是否吸附到正确位置
+        const dist = f.distanceToTarget();
+        if (dist <= CONFIG.SNAP_DISTANCE) {
+            // 吸附成功
+            f.x = f.targetX;
+            f.y = f.targetY;
+            f.isSnapped = true;
+            gameState.completeCount++;
+            f.triggerSnapFlash();
+            console.log('播放音效: SFX_ADSORB_01');
+
+            // 更新网格映射
+            const gridIdx = f.targetRow * CONFIG.GRID_COLS + f.targetCol;
+            gameState.gridMap[gridIdx] = f;
+
+            if (gameState.completeCount === CONFIG.FRAGMENT_COUNT) {
+                setTimeout(() => { alert('🎉 恭喜通关！'); }, 500);
+            }
+        }
+    }
+
+    /* ===== 事件处理 ===== */
+    function handlePointerDown(e) {
+        e.preventDefault();
+        const pos = getPointerPos(e);
+
+        for (let i = gameState.fragments.length - 1; i >= 0; i--) {
+            const f = gameState.fragments[i];
+            if (!f.isSnapped && f.containsPoint(pos.x, pos.y)) {
+                gameState.draggingFragment = f;
+                gameState.dragStartX = f.x;
+                gameState.dragStartY = f.y;
+                break;
+            }
+        }
+    }
+
+    function handlePointerMove(e) {
+        if (!gameState.draggingFragment) return;
+        e.preventDefault();
+        
+        const pos = getPointerPos(e);
+        gameState.draggingFragment.x = pos.x - CONFIG.FRAGMENT_WIDTH / 2;
+        gameState.draggingFragment.y = pos.y - CONFIG.FRAGMENT_HEIGHT / 2;
+    }
+
+    function handlePointerUp(e) {
+        if (!gameState.draggingFragment) return;
+        handleDrop();
+        gameState.draggingFragment = null;
+    }
+
+    function getPointerPos(e) {
+        const rect = canvas.getBoundingClientRect();
+        const sx = canvas.width / rect.width;
+        const sy = canvas.height / rect.height;
+        
+        if (e.touches) {
+            return {
+                x: (e.touches[0].clientX - rect.left) * sx,
+                y: (e.touches[0].clientY - rect.top) * sy
+            };
+        }
+        return {
+            x: (e.clientX - rect.left) * sx,
+            y: (e.clientY - rect.top) * sy
+        };
+    }
+
+    /* ===== 事件监听 ===== */
+    canvas.addEventListener('mousedown', handlePointerDown);
+    canvas.addEventListener('mousemove', handlePointerMove);
+    canvas.addEventListener('mouseup', handlePointerUp);
+    canvas.addEventListener('mouseleave', handlePointerUp);
+    canvas.addEventListener('touchstart', handlePointerDown, { passive: false });
+    canvas.addEventListener('touchmove', handlePointerMove, { passive: false });
+    canvas.addEventListener('touchend', handlePointerUp);
+
+    window.onload = initGame;
+    </script>
+</body>
+</html>
